@@ -1,0 +1,914 @@
+/*
+- ============================================================================
+- Professional High-Speed Line Follower Robot (LFR) Firmware - V3.0 (Fixed)
+- Target MCU: STM32F103C8T6 (BluePill)
+- 
+- Hardware Pin Mapping:
+- ----------------------------------------------------------------------------
+- Buttons (Active-LOW Pullups):
+-   BTN1 = PA8  (UP / Increment / Next)
+-   BTN2 = PB15 (DOWN / Decrement / Prev)
+-   BTN3 = PB14 (ENTER / Select / Edit / Start)
+-   BTN4 = PB12 (BACK / Emergency Stop / Save)
+- 
+- Motors (Dual H-Bridge 20kHz PWM):
+-   Left Motor : pwmL1 = PA0 (FWD), pwmL2 = PA1 (REV)
+-   Right Motor: pwmR1 = PB8 (FWD), pwmR2 = PB9 (REV)
+- 
+- Indicators & Audio:
+-   Buzzer   = PB13 (Active HIGH)
+-   Line LED = PC14 (Detects line)
+-   Timer LED= PC13 (Active when off-line / timing / inverse)
+- 
+- Sensor Subsystem (14-Channel via Multiplexer):
+-   S0 = PA2, S1 = PA3, S2 = PA4, S3 = PA5
+-   SIG_PIN = PA6 (ADC 12-bit)
+- 
+- Display:
+-   0.96" I2C OLED (SSD1306 128x64) on default I2C1 (PB6=SCL, PB7=SDA)
+- 
+- Fixed Features:
+-   - Reliable Ending Box Stop (>= 12 solid black, no white in center + brake)
+-   - Arc-Sensor Optimized Auto Inverse Line Detection (no conflict with Stop)
+-   - 3 Independent PID Modes (Mode 1, Mode 2, Mode 3) stored in Flash
+- ============================================================================
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <U8g2lib.h>
+
+// ----------------------------------------------------------------------------
+// HARDWARE PIN DEFINITIONS
+// ----------------------------------------------------------------------------
+#define BTN_UP        PA8
+#define BTN_DOWN      PB15
+#define BTN_ENTER     PB14
+#define BTN_BACK      PB12
+
+#define PWM_L1        PA0
+#define PWM_L2        PA1
+#define PWM_R1        PB8
+#define PWM_R2        PB9
+
+#define PWM_FREQ      20000 // 20 kHz ultrasonic motor PWM
+#define BUZZER_PIN    PB13
+#define LED_LINE      PC14
+#define LED_STATUS    PC13
+
+#define MUX_S0        PA2
+#define MUX_S1        PA3
+#define MUX_S2        PA4
+#define MUX_S3        PA5
+#define SENSOR_SIG    PA6
+
+// ----------------------------------------------------------------------------
+// TUNING CONSTANTS & CONFIGURATION
+// ----------------------------------------------------------------------------
+#define NUM_SENSORS   14
+#define NUM_MODES     3
+#define SENSOR_CENTER 65.0f   // Center position: (14-1)/2 * 10 = 65
+
+// Button timing constants (ms)
+#define BTN_DEBOUNCE_MS     30
+#define BTN_REPEAT_DELAY_MS 400
+#define BTN_REPEAT_RATE_MS  100
+
+// Flash storage page for BluePill (Last 1KB page of 64KB Flash)
+#define FLASH_SETTINGS_ADDR 0x0800FC00UL
+#define CONFIG_MAGIC        0xB073 // Keeps your existing calibration & settings
+
+// ----------------------------------------------------------------------------
+// OLED DISPLAY INSTANCE (Hardware I2C)
+// ----------------------------------------------------------------------------
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+
+// Channel map for 14 multiplexed sensors
+const uint8_t CH_MAP[NUM_SENSORS] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+
+// ----------------------------------------------------------------------------
+// SYSTEM SETTINGS STRUCT (3 MODES + CALIBRATION)
+// ----------------------------------------------------------------------------
+struct PidProfile {
+  uint16_t baseSpeed;     // 0 - 255
+  uint16_t maxSpeed;      // 0 - 255
+  uint16_t turnSpeed;     // 0 - 255
+  uint16_t kp_x10;        // Kp * 10
+  uint16_t kd_x10;        // Kd * 10
+  uint16_t ki_x10;        // Ki * 10
+  uint16_t uTurnTimeout;  // ms before executing recovery (U-Turn)
+  uint16_t finishTimeout; // ms on full-black before stopping (T-Stop)
+};
+
+struct RobotConfig {
+  uint16_t magic;
+  uint16_t activeMode;              // 0 = Mode 1, 1 = Mode 2, 2 = Mode 3
+  PidProfile modes[NUM_MODES];      // 3 independent PID & Turn profiles
+  uint16_t minVal[NUM_SENSORS];
+  uint16_t maxVal[NUM_SENSORS];
+  uint16_t threshold[NUM_SENSORS];
+};
+
+RobotConfig cfg;
+
+// Helper to get currently active mode profile
+inline PidProfile& currentProfile() {
+  return cfg.modes[cfg.activeMode];
+}
+
+// ----------------------------------------------------------------------------
+// FLASH STORAGE (HAL DRIVER FOR STM32)
+// ----------------------------------------------------------------------------
+bool saveConfigToFlash() {
+  if (!__HAL_RCC_GET_FLAG(RCC_FLAG_HSIRDY)) {
+    __HAL_RCC_HSI_ENABLE();
+    uint32_t t = millis();
+    while (!__HAL_RCC_GET_FLAG(RCC_FLAG_HSIRDY) && millis() - t < 50) {}
+  }
+
+  HAL_FLASH_Unlock();
+  FLASH_EraseInitTypeDef eraseInit;
+  eraseInit.TypeErase   = FLASH_TYPEERASE_PAGES;
+  eraseInit.Banks       = FLASH_BANK_1;
+  eraseInit.PageAddress = FLASH_SETTINGS_ADDR;
+  eraseInit.NbPages     = 1;
+
+  uint32_t pageError = 0;
+  bool success = (HAL_FLASHEx_Erase(&eraseInit, &pageError) == HAL_OK);
+
+  if (success) {
+    const uint16_t *dataPtr = (const uint16_t *)&cfg;
+    for (uint32_t i = 0; i < sizeof(cfg) / 2; i++) {
+      if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD, FLASH_SETTINGS_ADDR + (i * 2), dataPtr[i]) != HAL_OK) {
+        success = false;
+        break;
+      }
+    }
+  }
+  HAL_FLASH_Lock();
+
+  if (success) {
+    success = (memcmp((const void *)FLASH_SETTINGS_ADDR, &cfg, sizeof(cfg)) == 0);
+  }
+  return success;
+}
+
+void loadDefaults() {
+  cfg.magic = CONFIG_MAGIC;
+  cfg.activeMode = 0; // Default: Mode 1
+
+  // Mode 1: Slow / Safe Track
+  cfg.modes[0] = {115, 190, 130, 32, 70, 0, 160, 40};
+
+  // Mode 2: Medium / Balanced Track
+  cfg.modes[1] = {145, 230, 155, 40, 95, 0, 135, 35};
+
+  // Mode 3: High Speed / Race Track
+  cfg.modes[2] = {185, 255, 185, 52, 130, 0, 100, 30};
+
+  for (int i = 0; i < NUM_SENSORS; i++) {
+    cfg.minVal[i] = 200;
+    cfg.maxVal[i] = 3800;
+    cfg.threshold[i] = 2000;
+  }
+}
+
+void loadConfigFromFlash() {
+  memcpy(&cfg, (const void *)FLASH_SETTINGS_ADDR, sizeof(cfg));
+  if (cfg.magic != CONFIG_MAGIC || cfg.activeMode >= NUM_MODES) {
+    loadDefaults();
+    saveConfigToFlash();
+  }
+}
+
+// ----------------------------------------------------------------------------
+// AUDIO-VISUAL & BUTTON DRIVER
+// ----------------------------------------------------------------------------
+void buzzerBeep(uint16_t durationMs) {
+  digitalWrite(BUZZER_PIN, HIGH);
+  delay(durationMs);
+  digitalWrite(BUZZER_PIN, LOW);
+}
+
+int readRawButtonState() {
+  if (!digitalRead(BTN_UP))    return 1;
+  if (!digitalRead(BTN_DOWN))  return 2;
+  if (!digitalRead(BTN_ENTER)) return 3;
+  if (!digitalRead(BTN_BACK))  return 4;
+  return 0;
+}
+
+int getButtonEvent(bool allowRepeat) {
+  static int lastRaw = 0, currentStable = 0;
+  static uint32_t changeTime = 0, lastEventTime = 0, pressStartTime = 0, lastRepeatTime = 0;
+  static bool eventSuppressed = false;
+
+  int rawState = readRawButtonState();
+  uint32_t now = millis();
+
+  if (rawState != lastRaw) {
+    lastRaw = rawState;
+    changeTime = now;
+    return 0;
+  }
+  if (now - changeTime < BTN_DEBOUNCE_MS) return 0;
+
+  if (rawState != currentStable) {
+    currentStable = rawState;
+    if (currentStable == 0) return 0;
+
+    pressStartTime = now;
+    lastRepeatTime = now;
+    if (now - lastEventTime < 160) {
+      eventSuppressed = true;
+      return 0;
+    }
+    eventSuppressed = false;
+    lastEventTime = now;
+    return currentStable;
+  }
+
+  if (currentStable == 0) return 0;
+
+  uint32_t heldTime = now - pressStartTime;
+  if (allowRepeat && !eventSuppressed && heldTime > BTN_REPEAT_DELAY_MS && now - lastRepeatTime > BTN_REPEAT_RATE_MS) {
+    lastRepeatTime = now;
+    lastEventTime = now;
+    return currentStable;
+  }
+  return 0;
+}
+
+void waitForButtonRelease() {
+  while (readRawButtonState() != 0) delay(10);
+  delay(40);
+}
+
+// ----------------------------------------------------------------------------
+// MOTOR CONTROLLER
+// ----------------------------------------------------------------------------
+void setMotorSpeeds(int leftSpeed, int rightSpeed) {
+  leftSpeed  = constrain(leftSpeed, -255, 255);
+  rightSpeed = constrain(rightSpeed, -255, 255);
+
+  if (leftSpeed >= 0) {
+    analogWrite(PWM_L1, leftSpeed);
+    analogWrite(PWM_L2, 0);
+  } else {
+    analogWrite(PWM_L1, 0);
+    analogWrite(PWM_L2, -leftSpeed);
+  }
+
+  if (rightSpeed >= 0) {
+    analogWrite(PWM_R1, rightSpeed);
+    analogWrite(PWM_R2, 0);
+  } else {
+    analogWrite(PWM_R1, 0);
+    analogWrite(PWM_R2, -rightSpeed);
+  }
+}
+
+void emergencyStop() {
+  setMotorSpeeds(0, 0);
+  digitalWrite(LED_LINE, LOW);
+  digitalWrite(LED_STATUS, LOW);
+  delay(150);
+  waitForButtonRelease();
+}
+
+// ----------------------------------------------------------------------------
+// SENSOR SUBSYSTEM (ARC-SENSOR OPTIMIZED INVERSE & FINISH DETECTION)
+// ----------------------------------------------------------------------------
+uint16_t rawSensorData[NUM_SENSORS];
+uint16_t normSensorData[NUM_SENSORS]; // Normalized 0 - 1000
+uint8_t  rawBlackSensors[NUM_SENSORS];// Raw: 1 = Black, 0 = White
+uint8_t  digitalSensors[NUM_SENSORS]; // Effective: 1 = Line, 0 = Background
+int      rawBlackCount = 0;
+int      activeSensorsCount = 0;
+float    weightedPosition = 0.0f;
+int      lastDirection = 1; // 1 = Left, 2 = Right
+bool     isInverseMode = false;
+bool     centerHasWhite = false;
+
+void setMuxChannel(uint8_t channel) {
+  digitalWrite(MUX_S0, channel & 0x01);
+  digitalWrite(MUX_S1, (channel >> 1) & 0x01);
+  digitalWrite(MUX_S2, (channel >> 2) & 0x01);
+  digitalWrite(MUX_S3, (channel >> 3) & 0x01);
+}
+
+void readAllSensors() {
+  for (int i = 0; i < NUM_SENSORS; i++) {
+    setMuxChannel(CH_MAP[i]);
+    delayMicroseconds(6);
+    analogRead(SENSOR_SIG); // Dummy read to clear sample-and-hold capacitor
+    rawSensorData[i] = analogRead(SENSOR_SIG);
+  }
+}
+
+void evaluateLine() {
+  readAllSensors();
+  rawBlackCount = 0;
+
+  for (int i = 0; i < NUM_SENSORS; i++) {
+    long normalized = map(rawSensorData[i], cfg.minVal[i], cfg.maxVal[i], 0, 1000);
+    normSensorData[i] = (uint16_t)constrain(normalized, 0, 1000);
+
+    rawBlackSensors[i] = (rawSensorData[i] > cfg.threshold[i]) ? 1 : 0;
+    if (rawBlackSensors[i]) rawBlackCount++;
+  }
+
+  // Check if any center sensor (3..10) sees white (True = White line inside, False = Solid Black box)
+  centerHasWhite = (!rawBlackSensors[3] || !rawBlackSensors[4] || !rawBlackSensors[5] ||
+                    !rawBlackSensors[6] || !rawBlackSensors[7] || !rawBlackSensors[8] ||
+                    !rawBlackSensors[9] || !rawBlackSensors[10]);
+
+  // Arc-sensor side checks (ignores far outer 0 & 13 which lag behind on entry)
+  bool leftSideBlack  = rawBlackSensors[1] || rawBlackSensors[2] || rawBlackSensors[3];
+  bool rightSideBlack = rawBlackSensors[10] || rawBlackSensors[11] || rawBlackSensors[12];
+
+  // Auto Inverse Line Detection with Hysteresis:
+  // Enter Inverse ONLY when both sides are black AND there is a white line in the center
+  if (!isInverseMode) {
+    if (leftSideBlack && rightSideBlack && centerHasWhite &&
+        rawBlackCount >= 8 && rawBlackCount <= 13) {
+      isInverseMode = true;
+    }
+  } 
+  // Exit Inverse: Both sides see white background with a black line inside
+  else {
+    if (!rawBlackSensors[1] && !rawBlackSensors[2] &&
+        !rawBlackSensors[11] && !rawBlackSensors[12] &&
+        rawBlackCount > 0 && rawBlackCount <= 5) {
+      isInverseMode = false;
+    }
+  }
+
+  activeSensorsCount = 0;
+  long weightedSum = 0;
+
+  for (int i = 0; i < NUM_SENSORS; i++) {
+    // Invert sensor readings when on a white-line / black-surface section
+    digitalSensors[i] = isInverseMode ? (1 - rawBlackSensors[i]) : rawBlackSensors[i];
+
+    if (digitalSensors[i]) {
+      activeSensorsCount++;
+      weightedSum += (i * 10);
+    }
+  }
+
+  if (activeSensorsCount > 0) {
+    weightedPosition = (float)weightedSum / activeSensorsCount;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// UI & DISPLAY HELPERS
+// ----------------------------------------------------------------------------
+void drawHeader(const char *title) {
+  u8g2.setFont(u8g2_font_6x10_tf);
+  u8g2.drawStr(0, 9, title);
+  u8g2.drawLine(0, 11, 128, 11);
+}
+
+void displayMessage(const char *line1, const char *line2 = "", const char *line3 = "", const char *line4 = "") {
+  u8g2.clearBuffer();
+  drawHeader(line1);
+  u8g2.drawStr(0, 26, line2);
+  u8g2.drawStr(0, 42, line3);
+  u8g2.drawStr(0, 58, line4);
+  u8g2.sendBuffer();
+}
+
+// ----------------------------------------------------------------------------
+// AUTONOMOUS LINE FOLLOWING LOOP
+// ----------------------------------------------------------------------------
+void runLineFollow() {
+  const PidProfile &m = currentProfile();
+
+  char modeLine[24];
+  sprintf(modeLine, "Active: MODE %u", cfg.activeMode + 1);
+  displayMessage("LFR ACTIVE", modeLine, "Arming motors...", "Press B4 to abort");
+  waitForButtonRelease();
+  buzzerBeep(100);
+  delay(400);
+
+  isInverseMode = false;
+  float error = 0.0f;
+  float prevError = 0.0f;
+  float integral = 0.0f;
+  uint32_t finishTimer = 0;
+
+  const float Kp = m.kp_x10 / 10.0f;
+  const float Kd = m.kd_x10 / 10.0f;
+  const float Ki = m.ki_x10 / 10.0f;
+
+  while (true) {
+    evaluateLine();
+    digitalWrite(LED_LINE, activeSensorsCount > 0);
+
+    // 1. Line Detected
+    if (activeSensorsCount > 0) {
+      error = SENSOR_CENTER - weightedPosition;
+      if (error < 0) lastDirection = 1;      // Line is to the left
+      else if (error > 0) lastDirection = 2; // Line is to the right
+
+      // Stop Line / Finish Check: Solid black (>= 12 sensors) with NO white line in center
+      if (!isInverseMode && rawBlackCount >= 12 && !centerHasWhite) {
+        if (finishTimer == 0) finishTimer = millis();
+        digitalWrite(LED_STATUS, HIGH);
+
+        if (millis() - finishTimer >= m.finishTimeout) {
+          setMotorSpeeds(-120, -120); // Instant reverse brake so it stops inside the box
+          delay(35);
+          emergencyStop();
+          buzzerBeep(300);
+          displayMessage("GOAL REACHED", "Course Finished!", modeLine, "Press B4 to Exit");
+          while (digitalRead(BTN_BACK)) {}
+          waitForButtonRelease();
+          return;
+        }
+        // Creep slowly straight while verifying finish box (prevents overshooting)
+        int creepSpeed = min((int)m.baseSpeed, 95);
+        setMotorSpeeds(creepSpeed, creepSpeed);
+        continue;
+      } else {
+        finishTimer = 0;
+        digitalWrite(LED_STATUS, isInverseMode ? HIGH : LOW);
+      }
+
+      // PID Calculation
+      integral += error;
+      integral = constrain(integral, -100.0f, 100.0f); // Anti-windup
+      float derivative = error - prevError;
+      prevError = error;
+
+      float correction = (error * Kp) + (derivative * Kd) + (integral * Ki);
+
+      int leftMotorPWM  = m.baseSpeed - (int)correction;
+      int rightMotorPWM = m.baseSpeed + (int)correction;
+
+      leftMotorPWM  = constrain(leftMotorPWM, -255, m.maxSpeed);
+      rightMotorPWM = constrain(rightMotorPWM, -255, m.maxSpeed);
+
+      setMotorSpeeds(leftMotorPWM, rightMotorPWM);
+    } 
+    // 2. Line Lost / Acute Turn Recovery (U-Turn)
+    else {
+      finishTimer = 0;
+      digitalWrite(LED_STATUS, HIGH);
+      uint32_t lostStartTime = millis();
+
+      while (activeSensorsCount == 0) {
+        setMotorSpeeds(m.turnSpeed, m.turnSpeed);
+        evaluateLine();
+        if (!digitalRead(BTN_BACK)) { emergencyStop(); return; }
+
+        // Execute recovery search pivot if U-Turn timeout reached
+        if (millis() - lostStartTime > m.uTurnTimeout) {
+          if (lastDirection == 1) {
+            setMotorSpeeds(m.turnSpeed, -m.turnSpeed); // Spin Left
+          } else {
+            setMotorSpeeds(-m.turnSpeed, m.turnSpeed); // Spin Right
+          }
+
+          // Spin until center sensors lock back onto the track
+          while (digitalSensors[6] == 0 && digitalSensors[7] == 0) {
+            evaluateLine();
+            if (!digitalRead(BTN_BACK)) { emergencyStop(); return; }
+          }
+          break;
+        }
+      }
+      digitalWrite(LED_STATUS, isInverseMode ? HIGH : LOW);
+      prevError = 0.0f;
+      integral = 0.0f;
+    }
+
+    // Emergency manual abort
+    if (!digitalRead(BTN_BACK)) {
+      emergencyStop();
+      return;
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// SENSOR CALIBRATION PROCEDURE
+// ----------------------------------------------------------------------------
+void runSweepSample(int direction, uint32_t durationMs, uint16_t *minArr, uint16_t *maxArr) {
+  int sweepSpeed = currentProfile().turnSpeed;
+  setMotorSpeeds(direction * sweepSpeed, -direction * sweepSpeed);
+  uint32_t start = millis();
+  while (millis() - start < durationMs) {
+    readAllSensors();
+    for (int i = 0; i < NUM_SENSORS; i++) {
+      if (rawSensorData[i] < minArr[i]) minArr[i] = rawSensorData[i];
+      if (rawSensorData[i] > maxArr[i]) maxArr[i] = rawSensorData[i];
+    }
+  }
+  setMotorSpeeds(0, 0);
+}
+
+void calibrateSensors() {
+  displayMessage("CALIBRATION", "Place bot over line", "B3: Start Scan", "B4: Cancel");
+  waitForButtonRelease();
+
+  while (true) {
+    int btn = getButtonEvent(false);
+    if (btn == 4) return;
+    if (btn == 3) break;
+  }
+
+  displayMessage("CALIBRATING", "Sweeping track...", "Do not disturb bot");
+  buzzerBeep(80);
+  delay(300);
+
+  uint16_t sampleMin[NUM_SENSORS];
+  uint16_t sampleMax[NUM_SENSORS];
+  for (int i = 0; i < NUM_SENSORS; i++) {
+    sampleMin[i] = 4095;
+    sampleMax[i] = 0;
+  }
+
+  // 3-Stage Rotation Sweep (Left -> Right -> Center)
+  runSweepSample(-1, 400, sampleMin, sampleMax);
+  delay(100);
+  runSweepSample(+1, 800, sampleMin, sampleMax);
+  delay(100);
+  runSweepSample(-1, 400, sampleMin, sampleMax);
+  delay(100);
+
+  // Calculate & Save Midpoint Thresholds
+  for (int i = 0; i < NUM_SENSORS; i++) {
+    cfg.minVal[i] = sampleMin[i];
+    cfg.maxVal[i] = sampleMax[i];
+    cfg.threshold[i] = (sampleMin[i] + sampleMax[i]) / 2;
+  }
+
+  if (saveConfigToFlash()) {
+    buzzerBeep(150);
+    displayMessage("CALIBRATION", "Success!", "Settings Saved", "Press B4");
+  } else {
+    buzzerBeep(600);
+    displayMessage("CALIBRATION", "Flash Write Error!", "", "Press B4");
+  }
+
+  while (readRawButtonState() == 0) {}
+  waitForButtonRelease();
+}
+
+// ----------------------------------------------------------------------------
+// SENSOR DIAGNOSTIC VISUALIZER (BAR GRAPH & INVERSE STATUS)
+// ----------------------------------------------------------------------------
+void showSensorDiagnostics() {
+  isInverseMode = false;
+  waitForButtonRelease();
+  while (true) {
+    int btn = getButtonEvent(false);
+    if (btn == 4) break;
+
+    evaluateLine();
+    u8g2.clearBuffer();
+    drawHeader("SENSOR DIAGNOSTIC");
+
+    // Draw 14 bar graphs for sensor reflectance
+    const int barWidth = 7;
+    const int barGap = 2;
+    const int baseY = 54;
+    const int maxHeight = 38;
+
+    for (int i = 0; i < NUM_SENSORS; i++) {
+      int h = (int)((long)normSensorData[i] * maxHeight / 1000);
+      if (h < 1) h = 1;
+      int x = 2 + (i * (barWidth + barGap));
+      if (digitalSensors[i]) {
+        u8g2.drawBox(x, baseY - h, barWidth, h); // Filled box = effective line detected
+      } else {
+        u8g2.drawFrame(x, baseY - h, barWidth, h);
+      }
+    }
+
+    // Display Pos, Active count & Normal/Inverse status
+    char stats[28];
+    sprintf(stats, "P:%d S:%d [%s]", (int)weightedPosition, activeSensorsCount, isInverseMode ? "INV" : "NRM");
+    u8g2.setFont(u8g2_font_5x8_tf);
+    u8g2.drawStr(2, 63, stats);
+    u8g2.drawStr(94, 63, "[B4:Out]");
+
+    u8g2.sendBuffer();
+  }
+  waitForButtonRelease();
+}
+
+// ----------------------------------------------------------------------------
+// MODE SELECTION MENU (MODE 1, MODE 2, MODE 3)
+// ----------------------------------------------------------------------------
+void showModeSelectMenu() {
+  int selected = cfg.activeMode;
+  waitForButtonRelease();
+
+  const char *modeLabels[NUM_MODES] = {
+    "Mode 1 (Slow/Safe)",
+    "Mode 2 (Balanced)",
+    "Mode 3 (Fast/Race)"
+  };
+
+  while (true) {
+    int btn = getButtonEvent(false);
+    if (btn == 1) {
+      selected = (selected == 0) ? NUM_MODES - 1 : selected - 1;
+    } else if (btn == 2) {
+      selected = (selected == NUM_MODES - 1) ? 0 : selected + 1;
+    } else if (btn == 3) {
+      cfg.activeMode = (uint16_t)selected;
+      saveConfigToFlash();
+      buzzerBeep(70);
+      waitForButtonRelease();
+      return;
+    } else if (btn == 4) {
+      waitForButtonRelease();
+      return;
+    }
+
+    u8g2.clearBuffer();
+    drawHeader("SELECT PID MODE");
+
+    for (int i = 0; i < NUM_MODES; i++) {
+      int y = 16 + (i * 14);
+      char rowBuf[26];
+      sprintf(rowBuf, "%c %s", (i == cfg.activeMode) ? '*' : ' ', modeLabels[i]);
+
+      if (i == selected) {
+        u8g2.drawBox(0, y, 128, 12);
+        u8g2.setDrawColor(0);
+        u8g2.drawStr(2, y + 10, rowBuf);
+        u8g2.setDrawColor(1);
+      } else {
+        u8g2.drawStr(2, y + 10, rowBuf);
+      }
+    }
+
+    u8g2.setFont(u8g2_font_5x8_tf);
+    u8g2.drawStr(2, 63, "B3:Select & Save  B4:Back");
+    u8g2.sendBuffer();
+  }
+}
+
+// ----------------------------------------------------------------------------
+// PID & TURN PARAMETER TUNING MENU (FOR ACTIVE MODE)
+// ----------------------------------------------------------------------------
+struct TunableItem {
+  const char *label;
+  uint16_t *valuePtr;
+  uint16_t minVal;
+  uint16_t maxVal;
+  uint16_t step;
+  bool isDecimal;
+};
+
+#define PARAM_COUNT 8
+
+void showPIDTuningMenu() {
+  PidProfile &m = currentProfile();
+
+  TunableItem tuningList[PARAM_COUNT] = {
+    {"Base Speed",  &m.baseSpeed,     0,   255,  5,  false},
+    {"Max Speed",   &m.maxSpeed,      0,   255,  5,  false},
+    {"Turn Speed",  &m.turnSpeed,     0,   255,  5,  false},
+    {"Kp Gain",     &m.kp_x10,        0,   250,  1,  true},
+    {"Kd Gain",     &m.kd_x10,        0,   300,  2,  true},
+    {"Ki Gain",     &m.ki_x10,        0,   100,  1,  true},
+    {"U-Turn (ms)", &m.uTurnTimeout,  10,  600,  10, false},
+    {"T-Stop (ms)", &m.finishTimeout, 10,  500,  5,  false}
+  };
+
+  int currentIndex = 0;
+  bool isEditing = false;
+  waitForButtonRelease();
+
+  while (true) {
+    int btn = getButtonEvent(isEditing);
+    if (btn != 0) {
+      if (!isEditing) {
+        if (btn == 1) currentIndex = (currentIndex == 0) ? PARAM_COUNT - 1 : currentIndex - 1;
+        else if (btn == 2) currentIndex = (currentIndex == PARAM_COUNT - 1) ? 0 : currentIndex + 1;
+        else if (btn == 3) isEditing = true;
+        else if (btn == 4) {
+          saveConfigToFlash();
+          buzzerBeep(60);
+          waitForButtonRelease();
+          return;
+        }
+      } else {
+        TunableItem &item = tuningList[currentIndex];
+        long val = *item.valuePtr;
+        if (btn == 1) val = min((long)item.maxVal, val + item.step);
+        else if (btn == 2) val = max((long)item.minVal, val - item.step);
+        else if (btn == 3 || btn == 4) {
+          isEditing = false;
+          saveConfigToFlash();
+          buzzerBeep(30);
+        }
+        *item.valuePtr = (uint16_t)val;
+      }
+    }
+
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_6x10_tf);
+
+    char headerBuf[24];
+    if (isEditing) {
+      sprintf(headerBuf, "MODE %u [EDITING]", cfg.activeMode + 1);
+    } else {
+      sprintf(headerBuf, "MODE %u TUNING", cfg.activeMode + 1);
+    }
+    u8g2.drawStr(0, 9, headerBuf);
+    u8g2.drawLine(0, 11, 128, 11);
+
+    int topIndex = (currentIndex < 4) ? 0 : currentIndex - 3;
+    for (int r = 0; r < 4; r++) {
+      int idx = topIndex + r;
+      if (idx >= PARAM_COUNT) break;
+
+      int y = 14 + (r * 12);
+      bool isSelected = (idx == currentIndex);
+
+      if (isSelected && !isEditing) {
+        u8g2.drawBox(0, y, 128, 12);
+        u8g2.setDrawColor(0);
+      } else if (isSelected && isEditing) {
+        u8g2.drawFrame(0, y, 128, 12);
+      }
+
+      u8g2.drawStr(3, y + 10, tuningList[idx].label);
+
+      char valBuffer[12];
+      if (tuningList[idx].isDecimal) {
+        sprintf(valBuffer, "%u.%u", *tuningList[idx].valuePtr / 10, *tuningList[idx].valuePtr % 10);
+      } else {
+        sprintf(valBuffer, "%u", *tuningList[idx].valuePtr);
+      }
+      u8g2.drawStr(128 - u8g2.getStrWidth(valBuffer) - 4, y + 10, valBuffer);
+      u8g2.setDrawColor(1);
+    }
+    u8g2.sendBuffer();
+  }
+}
+
+// ----------------------------------------------------------------------------
+// MOTOR TEST UTILITY
+// ----------------------------------------------------------------------------
+void runMotorTest() {
+  displayMessage("MOTOR DIAGNOSTIC", "B1: Both FWD 120", "B2: Turn L / R", "B4: Exit");
+  waitForButtonRelease();
+
+  while (true) {
+    int btn = getButtonEvent(false);
+    if (btn == 4) break;
+    if (btn == 1) {
+      setMotorSpeeds(120, 120);
+      delay(800);
+      setMotorSpeeds(0, 0);
+    } else if (btn == 2) {
+      setMotorSpeeds(-120, 120);
+      delay(500);
+      setMotorSpeeds(120, -120);
+      delay(500);
+      setMotorSpeeds(0, 0);
+    }
+  }
+  setMotorSpeeds(0, 0);
+  waitForButtonRelease();
+}
+
+// ----------------------------------------------------------------------------
+// MAIN INTERACTIVE MENU (SCROLLABLE 6 ITEMS)
+// ----------------------------------------------------------------------------
+#define MAIN_MENU_ITEMS 6
+#define VISIBLE_MENU_ROWS 5
+
+void showMainMenu(int selection) {
+  u8g2.clearBuffer();
+
+  char headerBuf[24];
+  sprintf(headerBuf, "STM32 LFR [MODE %u]", cfg.activeMode + 1);
+  drawHeader(headerBuf);
+
+  char modeItemBuf[24];
+  sprintf(modeItemBuf, "2. Select Mode (M%u)", cfg.activeMode + 1);
+
+  const char *menuNames[MAIN_MENU_ITEMS] = {
+    "1. Start Follow",
+    modeItemBuf,
+    "3. PID & Turn Tune",
+    "4. Calibrate Sensors",
+    "5. Sensor Graph",
+    "6. Motor Test"
+  };
+
+  int topIndex = (selection < VISIBLE_MENU_ROWS) ? 0 : (selection - VISIBLE_MENU_ROWS + 1);
+
+  for (int r = 0; r < VISIBLE_MENU_ROWS; r++) {
+    int idx = topIndex + r;
+    if (idx >= MAIN_MENU_ITEMS) break;
+
+    int y = 14 + (r * 10);
+    if (idx == selection) {
+      u8g2.drawBox(0, y, 128, 10);
+      u8g2.setDrawColor(0);
+      u8g2.drawStr(2, y + 8, menuNames[idx]);
+      u8g2.setDrawColor(1);
+    } else {
+      u8g2.drawStr(2, y + 8, menuNames[idx]);
+    }
+  }
+  u8g2.sendBuffer();
+}
+
+// ----------------------------------------------------------------------------
+// SETUP & INITIALIZATION
+// ----------------------------------------------------------------------------
+void setup() {
+  // 1. Audio & Status Indicators
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_LINE, OUTPUT);
+  pinMode(LED_STATUS, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(LED_LINE, LOW);
+  digitalWrite(LED_STATUS, LOW);
+
+  // 2. Hardware Buttons (Internal Pullups)
+  pinMode(BTN_UP, INPUT_PULLUP);
+  pinMode(BTN_DOWN, INPUT_PULLUP);
+  pinMode(BTN_ENTER, INPUT_PULLUP);
+  pinMode(BTN_BACK, INPUT_PULLUP);
+
+  // 3. Sensor Multiplexer & Analog Read
+  pinMode(MUX_S0, OUTPUT);
+  pinMode(MUX_S1, OUTPUT);
+  pinMode(MUX_S2, OUTPUT);
+  pinMode(MUX_S3, OUTPUT);
+  pinMode(SENSOR_SIG, INPUT_ANALOG);
+  analogReadResolution(12); // STM32 12-bit ADC (0-4095)
+
+  // 4. High Frequency PWM Motor Driver
+  pinMode(PWM_L1, OUTPUT);
+  pinMode(PWM_L2, OUTPUT);
+  pinMode(PWM_R1, OUTPUT);
+  pinMode(PWM_R2, OUTPUT);
+  analogWriteResolution(8); // 8-bit PWM (0-255)
+  analogWriteFrequency(PWM_FREQ);
+  setMotorSpeeds(0, 0);
+
+  // 5. OLED Display Setup (I2C)
+  Wire.begin();
+  u8g2.begin();
+  u8g2.setBusClock(400000); // 400kHz Fast-mode I2C
+
+  // 6. Flash Configuration
+  loadConfigFromFlash();
+
+  // Splash Screen
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_9x15_tf);
+  u8g2.drawStr(20, 28, "LFR STM32");
+  u8g2.setFont(u8g2_font_6x10_tf);
+  u8g2.drawStr(16, 48, "V3.0 Inv + StopFix");
+  u8g2.sendBuffer();
+  buzzerBeep(80);
+  delay(1200);
+}
+
+// ----------------------------------------------------------------------------
+// MAIN LOOP
+// ----------------------------------------------------------------------------
+void loop() {
+  static int menuSelection = 0;
+  static bool needsRedraw = true;
+
+  if (needsRedraw) {
+    showMainMenu(menuSelection);
+    needsRedraw = false;
+  }
+
+  int btn = getButtonEvent(false);
+  if (btn != 0) {
+    needsRedraw = true;
+    if (btn == 1) { // UP
+      menuSelection = (menuSelection == 0) ? MAIN_MENU_ITEMS - 1 : menuSelection - 1;
+    } else if (btn == 2) { // DOWN
+      menuSelection = (menuSelection == MAIN_MENU_ITEMS - 1) ? 0 : menuSelection + 1;
+    } else if (btn == 3) { // ENTER
+      switch (menuSelection) {
+        case 0: runLineFollow(); break;
+        case 1: showModeSelectMenu(); break;
+        case 2: showPIDTuningMenu(); break;
+        case 3: calibrateSensors(); break;
+        case 4: showSensorDiagnostics(); break;
+        case 5: runMotorTest(); break;
+      }
+      waitForButtonRelease();
+    }
+  }
+}
